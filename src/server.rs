@@ -836,6 +836,10 @@ pub async fn start_ipc_url_server() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn wait_initial_config_sync() {
     if crate::platform::is_root() {
+        #[cfg(target_os = "macos")]
+        if crate::is_server() {
+            tokio::spawn(crate::fp_pair::follow_service_password());
+        }
         return;
     }
 
