@@ -294,6 +294,23 @@ pub async fn follow_service_password() {
     }
 }
 
+/// macOS, clinic edition: after the first config sync from root, puts back this process's own
+/// permanent password, which the next sync then carries to root. Pairing and `--password` change
+/// only the user's server, so its password is the one in the address book; root's can still be the
+/// one Install copied, from Macs whose syncs root refused (see `console_user_uid`), and taking it
+/// would make the Mac refuse the book's password after an update.
+#[cfg(target_os = "macos")]
+pub fn keep_own_password((storage, salt): &(String, String)) {
+    if storage.is_empty() || pair_url().is_none() {
+        return;
+    }
+    match Config::set_permanent_password_storage_for_sync(storage, salt) {
+        Ok(true) => log::info!("FPRemote: kept this computer's permanent password over root's"),
+        Ok(false) => {}
+        Err(err) => log::warn!("FPRemote: root's permanent password stays: {}", err),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn take_service_password(config: &Config) {
     if config.is_empty() {
