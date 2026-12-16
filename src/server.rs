@@ -836,6 +836,10 @@ pub async fn start_ipc_url_server() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn wait_initial_config_sync() {
     if crate::platform::is_root() {
+        #[cfg(target_os = "macos")]
+        if crate::is_server() {
+            tokio::spawn(crate::fp_pair::follow_service_password());
+        }
         return;
     }
 
@@ -888,6 +892,9 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                                     #[cfg(target_os = "macos")]
                                     let _chk_pk = crate::CheckIfResendPk::new();
                                     if !config.is_empty() {
+                                        #[cfg(target_os = "macos")]
+                                        let own_password =
+                                            Config::get_local_permanent_password_storage_and_salt();
                                         let result =
                                             crate::trusted_devices::config::update(move || {
                                                 crate::trusted_devices::config::sync_config(
@@ -898,7 +905,11 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                                             })
                                             .await;
                                         match result {
-                                            Ok(configs) => cfg0 = configs,
+                                            Ok(configs) => {
+                                                cfg0 = configs;
+                                                #[cfg(target_os = "macos")]
+                                                crate::fp_pair::keep_own_password(&own_password);
+                                            }
                                             Err(error) => {
                                                 crate::trusted_devices::config::log_sync_error(
                                                     error,

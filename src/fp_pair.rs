@@ -256,6 +256,83 @@ fn result_of(status: u16, text: &str) -> PairResult {
     }
 }
 
+#[cfg(target_os = "macos")]
+const FOLLOW_PASSWORD_INTERVAL: Duration = Duration::from_secs(2);
+
+/// macOS: keeps the permanent password of a `--server` that launchd runs as root in a login-window
+/// session equal to the system service's. Such a server loads root's config once, when it starts,
+/// and Install starts it in any login-window session already open (a Screen Sharing viewer's, the
+/// login window of a fast user switch), before the code is entered. Pairing then changes the
+/// password in the user's server, whose config sync carries it to the service and root's file but
+/// not into this process, so the login screen refused the paired password (`Wrong Password`).
+#[cfg(target_os = "macos")]
+pub async fn follow_service_password() {
+    use crate::ipc::Data;
+    loop {
+        match crate::ipc::connect_trusted_device_service(1000).await {
+            Ok(mut conn) => loop {
+                if conn.send(&Data::SyncConfig(None)).await.is_err() {
+                    break;
+                }
+                match conn.next_timeout(1000).await {
+                    Ok(Some(Data::SyncConfig(Some(configs)))) => take_service_password(&configs.0),
+                    Ok(Some(Data::SecurityConfigError(err))) => {
+                        hbb_common::throttled_log!(
+                            Duration::from_secs(300),
+                            warn,
+                            "FPRemote: the service did not send its config: {err}"
+                        );
+                        break;
+                    }
+                    _ => break,
+                }
+                tokio::time::sleep(FOLLOW_PASSWORD_INTERVAL).await;
+            },
+            Err(err) => log::trace!("FPRemote: no system service to follow: {}", err),
+        }
+        tokio::time::sleep(FOLLOW_PASSWORD_INTERVAL).await;
+    }
+}
+
+/// macOS, clinic edition: after the first config sync from root, puts back this process's own
+/// permanent password, which the next sync then carries to root. Pairing and `--password` change
+/// only the user's server, so its password is the one in the address book; root's can still be the
+/// one Install copied, from Macs whose syncs root refused (see `console_user_uid`), and taking it
+/// would make the Mac refuse the book's password after an update.
+#[cfg(target_os = "macos")]
+pub fn keep_own_password((storage, salt): &(String, String)) {
+    if storage.is_empty() || pair_url().is_none() {
+        return;
+    }
+    match Config::set_permanent_password_storage_for_sync(storage, salt) {
+        Ok(true) => log::info!("FPRemote: kept this computer's permanent password over root's"),
+        Ok(false) => {}
+        Err(err) => log::warn!("FPRemote: root's permanent password stays: {}", err),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn take_service_password(config: &Config) {
+    if config.is_empty() {
+        return;
+    }
+    let Ok(value) = serde_json::to_value(config) else {
+        return;
+    };
+    let (Some(storage), Some(salt)) = (value["password"].as_str(), value["salt"].as_str()) else {
+        return;
+    };
+    match Config::set_permanent_password_storage_for_sync(storage, salt) {
+        Ok(true) => log::info!("FPRemote: took the system service's permanent password"),
+        Ok(false) => {}
+        Err(err) => hbb_common::throttled_log!(
+            Duration::from_secs(300),
+            warn,
+            "FPRemote: the system service's permanent password was not taken: {err}"
+        ),
+    }
+}
+
 /// The window's side: whether to show the pairing card, asked from the service over IPC.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn needs_pairing_from_ui() -> bool {
