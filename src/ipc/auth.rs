@@ -182,7 +182,10 @@ fn console_owner_uid() -> Option<u32> {
 #[inline]
 fn active_uid_strict() -> Option<u32> {
     // Prefer the filesystem metadata over parsing external command output.
-    console_owner_uid()
+    match console_owner_uid() {
+        Some(0) => crate::platform::macos::console_user_uid().or(Some(0)),
+        uid => uid,
+    }
 }
 
 #[cfg(target_os = "linux")]

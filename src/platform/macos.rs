@@ -795,6 +795,29 @@ pub fn is_prelogin() -> bool {
     get_active_userid() == "0"
 }
 
+/// FashionPoint: the uid of the user whose session is on the screen, as macOS's own record
+/// (SCDynamicStore's console user) has it; 0 at the login window. `/dev/console` can stay root's
+/// while a user's session is on the screen (macOS 27.2, and while a Screen Sharing viewer is
+/// connected), and the system service then refused that user's config sync, so a password set
+/// by pairing never reached the login screen.
+pub fn console_user_uid() -> Option<u32> {
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    extern "C" {
+        fn SCDynamicStoreCopyConsoleUser(
+            store: *const std::ffi::c_void,
+            uid: *mut u32,
+            gid: *mut u32,
+        ) -> core_foundation::string::CFStringRef;
+    }
+    let (mut uid, mut gid) = (0, 0);
+    let name = unsafe { SCDynamicStoreCopyConsoleUser(std::ptr::null(), &mut uid, &mut gid) };
+    if name.is_null() {
+        return None;
+    }
+    unsafe { core_foundation::base::CFRelease(name as _) };
+    Some(uid)
+}
+
 // https://stackoverflow.com/questions/11505255/osx-check-if-the-screen-is-locked
 // No "CGSSessionScreenIsLocked" can be found when macOS is not locked.
 //
