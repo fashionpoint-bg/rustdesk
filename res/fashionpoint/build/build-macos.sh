@@ -87,6 +87,11 @@ export PATH=$CARGO_HOME/bin:$flutter/bin:$root/nasm-2.16.03:$PATH
 # RustDesk supports (Simeon, 21.11.2026), installed next to it by xcodes.
 export DEVELOPER_DIR=${FPB_XCODE:-/Applications/Xcode-26.2.0.app}/Contents/Developer
 [ -d "$DEVELOPER_DIR" ] || fail "$DEVELOPER_DIR is missing: install that Xcode next to the default one (xcodes)"
+# vcpkg builds its ports in a clean environment, where the compiler takes the SDK of the Command Line Tools: since
+# they became 27.2 (14.12.2026) its compiler check fails ("unknown architecture" in libSystem.tbd). The SDK of the
+# Xcode above, for the whole build, and vcpkg keeps both variables.
+SDKROOT=$(xcrun --sdk macosx --show-sdk-path) || fail "no macOS SDK in $DEVELOPER_DIR"
+export SDKROOT VCPKG_KEEP_ENV_VARS='DEVELOPER_DIR;SDKROOT'
 if [ "$arch" = x86_64 ]; then
   export LIBCLANG_PATH=$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain/usr/lib
   if ! lipo -archs "$LIBCLANG_PATH/libclang.dylib" | grep -qw x86_64; then
