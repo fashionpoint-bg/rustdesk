@@ -329,7 +329,7 @@ fn update_daemon_agent(agent_plist_file: String, update_source: UpdateSource) ->
         let cmd = binding
             .arg("-e")
             .arg(update_script_body)
-            .arg(&get_active_username())
+            .arg(&update_script_username())
             .arg(&current_pid)
             .arg(update_source_path)
             .arg(expected_sha256);
@@ -725,6 +725,23 @@ pub fn get_active_userid() -> String {
     get_active_user("-n")
 }
 
+// /dev/console can stay owned by root after a Screen Sharing login-window session,
+// so the updater names the user it runs as and asks the console only when that is root.
+fn update_script_username() -> String {
+    update_script_username_for(crate::username(), get_active_username)
+}
+
+fn update_script_username_for(
+    process_user: String,
+    console_user: impl FnOnce() -> String,
+) -> String {
+    if process_user.is_empty() || process_user == "root" {
+        console_user()
+    } else {
+        process_user
+    }
+}
+
 /// Return every UID with a login-window/session entry. Fast user switching
 /// can leave several GUI bootstrap domains alive at once, so updating only
 /// the console user can leave another user's agent on the old bundle.
@@ -1013,7 +1030,7 @@ fn update_me_from_source(update_source: UpdateSource) -> ResultType<()> {
             .arg(app_name.to_string())
             .arg(std::process::id().to_string())
             .arg(update_source_path)
-            .arg(get_active_username())
+            .arg(update_script_username())
             .arg(if is_installed_daemon { "0" } else { "1" })
             .arg(expected_sha256)
             .arg(expected_bundle_id)
@@ -2204,6 +2221,18 @@ mod update_tests {
 
         std::fs::remove_dir_all(test_dir).unwrap();
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn update_script_user_is_the_process_user_not_the_console_owner() {
+        assert_eq!(
+            update_script_username_for("clinic".to_owned(), || "root".to_owned()),
+            "clinic"
+        );
+        assert_eq!(
+            update_script_username_for("root".to_owned(), || "clinic".to_owned()),
+            "clinic"
+        );
     }
 
     #[test]
