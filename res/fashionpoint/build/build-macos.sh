@@ -97,12 +97,10 @@ if [ "$arch" = x86_64 ]; then
   if ! lipo -archs "$LIBCLANG_PATH/libclang.dylib" | grep -qw x86_64; then
     # Apple's Apple-silicon-only Xcode (what xcodes installs) has an arm64 libclang, which bindgen under Rosetta
     # cannot load: take LLVM 15.0.7's official x86_64 build in <root>/llvm-x86_64. clang 15 cannot parse the macOS 27
-    # SDK ("KernelKit requires -fdefine-target-os-macros"), so bindgen reads the newest Command Line Tools SDK below 26,
-    # the newest one proven with it (21.11.2026).
+    # SDK ("KernelKit requires -fdefine-target-os-macros"), so bindgen reads the SDK of the Xcode above (26.2). Up to
+    # 14.12.2026 it read the Command Line Tools' macOS 15 SDK, which their update to 27.2 removed.
     LIBCLANG_PATH=$root/llvm-x86_64/lib
-    sdk=$(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX1[0-9].*.sdk 2>/dev/null | sort -V | tail -1)
-    [ -n "$sdk" ] || fail "no macOS 1x SDK in /Library/Developer/CommandLineTools/SDKs for bindgen"
-    export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $sdk"
+    export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDKROOT"
   fi
   lipo -archs "$LIBCLANG_PATH/libclang.dylib" | grep -qw x86_64 || fail "$LIBCLANG_PATH/libclang.dylib has no x86_64 slice"
 fi
