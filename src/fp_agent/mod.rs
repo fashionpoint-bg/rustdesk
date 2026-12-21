@@ -49,7 +49,16 @@ OPTIONS (peer commands):
     --click <x,y>      key/type only: click this point first so the key goes to the window there
                        (required on Windows, except for ctrl+alt+del)
     --dy <n>           Wheel notches for mouse scroll (positive = up)
+
+MORE THAN ONE COMMAND ON A COMPUTER:
+    Each command above opens its own connection, and the computer shows its FPRemote panel every time.
+    For a series of steps use the MCP server (fpremote-agent mcp): it keeps one connection per computer,
+    and its screen_steps tool does several mouse and keyboard steps and a screenshot in one call.
+    Do not drive a screen with these commands from a shell loop or a script.
 ";
+
+const SERIES_NOTE: &str = "note: this command opens its own connection, so the computer shows its FPRemote panel \
+                           again for every command; for a series of steps use the MCP tools (screen_steps)";
 
 /// Entry point called by the thin binary. Runs one command to completion.
 pub fn main() {
@@ -302,23 +311,44 @@ fn take_point_flag(rest: &mut Vec<String>, name: &str) -> ResultType<Option<(i32
     )))
 }
 
+/// One screen command over a connection of its own, recorded in the audit log
+/// like the MCP screen tools (password redacted).
+async fn run_screen(
+    command: &str,
+    a: PeerArgs,
+    display: i32,
+    steps: Vec<screen::Step>,
+    shot: bool,
+) -> ResultType<Option<screen::Shot>> {
+    eprintln!("{SERIES_NOTE}");
+    let mut args: Vec<String> = std::env::args().skip(3).collect();
+    if let Some(password) = args.iter().position(|arg| arg == "--password").and_then(|i| args.get_mut(i + 1)) {
+        *password = "***".to_owned();
+    }
+    AgentConfig::append_audit(
+        &serde_json::json!({
+            "ts": hbb_common::get_time(),
+            "tool": format!("cli {command}"),
+            "device_id": a.id,
+            "args": args,
+        })
+        .to_string(),
+    );
+    let (cfg, session) = connect().await?;
+    let password = resolve_password(&session, &a.id, a.password).await;
+    let done = screen::work(&cfg.key, &session.token, &a.id, &password, display, &steps, shot).await;
+    session.logout().await.ok();
+    done
+}
+
 async fn run_screenshot() -> ResultType<()> {
     let mut a = peer_args("fpremote-agent screenshot <id> <out.png> [--display <n>] [--password <pw>]")?;
     let display = take_int_flag(&mut a.rest, "--display")?.unwrap_or(0);
     let out = a.rest.first().cloned().ok_or_else(|| anyhow!("missing <out.png>"))?;
-    let (cfg, session) = connect().await?;
-    let password = resolve_password(&session, &a.id, a.password).await;
-    let shot = screen::screenshot_to_file(
-        &cfg.key,
-        &session.token,
-        &a.id,
-        &password,
-        display,
-        Path::new(&out),
-    )
-    .await;
-    session.logout().await.ok();
-    let shot = shot?;
+    let shot = run_screen("screenshot", a, display, Vec::new(), true)
+        .await?
+        .ok_or_else(|| anyhow!("no screenshot was taken"))?;
+    shot.save(Path::new(&out))?;
     println!("saved {}x{} screenshot ({} bytes) to {}", shot.width, shot.height, shot.png.len(), out);
     Ok(())
 }
@@ -337,11 +367,7 @@ async fn run_mouse() -> ResultType<()> {
         ),
         _ => bail!("need <action> <x> <y>"),
     };
-    let (cfg, session) = connect().await?;
-    let password = resolve_password(&session, &a.id, a.password).await;
-    let r = screen::mouse(&cfg.key, &session.token, &a.id, &password, display, action, x, y).await;
-    session.logout().await.ok();
-    r?;
+    run_screen("mouse", a, display, vec![screen::Step::Mouse(action, x, y)], false).await?;
     println!("mouse {:?} at {x},{y} on display {display}", action);
     Ok(())
 }
@@ -353,22 +379,23 @@ async fn run_keyboard(typing: bool) -> ResultType<()> {
         "fpremote-agent key <id> [--click <x,y>] [--display <n>] <key>"
     })?;
     let display = take_int_flag(&mut a.rest, "--display")?.unwrap_or(0);
-    let focus = take_point_flag(&mut a.rest, "--click")?.map(|(x, y)| (display, x, y));
+    let focus = take_point_flag(&mut a.rest, "--click")?;
     let what = a.rest.join(" ");
     if what.is_empty() {
         bail!("nothing to send");
     }
-    let action = if typing {
-        screen::KeyboardAction::Type(&what)
+    let keys = if typing {
+        screen::Keys::text(&what)?
     } else {
-        screen::KeyboardAction::Press(&what)
+        screen::Keys::press(&what)?
     };
-    let (cfg, session) = connect().await?;
-    let password = resolve_password(&session, &a.id, a.password).await;
-    let r = screen::keyboard(&cfg.key, &session.token, &a.id, &password, action, focus).await;
-    session.logout().await.ok();
-    r?;
-    let where_ = focus.map_or(String::new(), |(_, x, y)| format!(" (clicked {x},{y} first)"));
+    let mut steps = Vec::new();
+    if let Some((x, y)) = focus {
+        steps.push(screen::Step::Mouse(screen::MouseAction::Click, x, y));
+    }
+    steps.push(screen::Step::Keys(keys, 1));
+    run_screen(if typing { "type" } else { "key" }, a, display, steps, false).await?;
+    let where_ = focus.map_or(String::new(), |(x, y)| format!(" (clicked {x},{y} first)"));
     println!("{} sent{where_}", if typing { "text" } else { "key" });
     Ok(())
 }

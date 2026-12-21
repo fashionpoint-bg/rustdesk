@@ -53,6 +53,10 @@ impl AgentInterface {
     fn take_login_error(&self) -> Option<String> {
         self.login_error.lock().unwrap().take()
     }
+
+    fn set_displays(&self, pi: &PeerInfo) {
+        *self.displays.lock().unwrap() = pi.displays.clone();
+    }
 }
 
 /// The agent logs in unattended only: without a password the client core asks
@@ -97,7 +101,7 @@ impl Interface for AgentInterface {
     }
 
     fn handle_peer_info(&self, pi: PeerInfo) {
-        *self.displays.lock().unwrap() = pi.displays.clone();
+        self.set_displays(&pi);
         self.lc.write().unwrap().handle_peer_info(&pi);
         self.logged_in.store(true, Ordering::SeqCst);
     }
@@ -135,6 +139,12 @@ pub struct Session {
     pub stream: Stream,
     pub interface: AgentInterface,
     next_id: i32,
+    /// When the login finished. A Windows peer's session window can take the
+    /// focus for a moment after that (see `screen`).
+    pub(super) opened: Instant,
+    /// A click has gone out on this connection, so a window the agent chose has
+    /// the focus on the peer (see `screen::keyboard_on`).
+    pub(super) clicked: bool,
 }
 
 impl Session {
@@ -162,13 +172,21 @@ impl Session {
         }
     }
 
+    /// Wait `time` on an open connection, answering the peer's keepalives and
+    /// dropping what it sends.
+    pub async fn pause(&mut self, time: Duration) -> ResultType<()> {
+        let until = Instant::now() + time;
+        while self.next_message_until(until).await?.is_some() {}
+        Ok(())
+    }
+
     /// The peer's platform as reported in its login PeerInfo (e.g. "Linux", "Windows").
     pub fn platform(&self) -> String {
         self.interface.lc.read().unwrap().info.platform.clone()
     }
 
-    /// The peer's displays as reported in its login PeerInfo (remote-control
-    /// sessions only): origin and size in the peer's virtual desktop.
+    /// The peer's displays as it last reported them (remote-control sessions
+    /// only): origin and size in the peer's virtual desktop.
     pub fn displays(&self) -> Vec<DisplayInfo> {
         self.interface.displays.lock().unwrap().clone()
     }
@@ -187,8 +205,8 @@ impl Session {
     }
 
     /// Read the next message from the peer, handling the transport-level
-    /// `TestDelay` keepalive transparently. Returns `None` when no other
-    /// message arrives within READ_TIMEOUT in total.
+    /// `TestDelay` keepalive transparently and dropping video frames. Returns
+    /// `None` when no other message arrives within READ_TIMEOUT in total.
     pub async fn next_message(&mut self) -> ResultType<Option<Message>> {
         self.next_message_until(Instant::now() + Duration::from_millis(READ_TIMEOUT))
             .await
@@ -209,9 +227,28 @@ impl Session {
                 Err(_) => return Ok(None),
                 Ok(Some(Ok(bytes))) => {
                     let msg = Message::parse_from_bytes(&bytes)?;
-                    if let Some(message::Union::TestDelay(t)) = msg.union {
-                        self.interface.handle_test_delay(t, &mut self.stream).await;
-                        continue;
+                    match msg.union {
+                        Some(message::Union::TestDelay(t)) => {
+                            self.interface.handle_test_delay(t, &mut self.stream).await;
+                            continue;
+                        }
+                        // The agent reads no video, but the peer's capture loop waits
+                        // up to 3 s for each frame to be acknowledged before the next
+                        // one, and a screenshot is taken in that loop.
+                        Some(message::Union::VideoFrame(_)) => {
+                            let mut misc = Misc::new();
+                            misc.set_video_received(true);
+                            let mut ack = Message::new();
+                            ack.set_misc(misc);
+                            self.stream.send(&ack).await?;
+                            continue;
+                        }
+                        // The peer's displays changed while the connection was open:
+                        // mouse coordinates are relative to their origins.
+                        Some(message::Union::PeerInfo(ref pi)) if !pi.displays.is_empty() => {
+                            self.interface.set_displays(pi);
+                        }
+                        _ => {}
                     }
                     return Ok(Some(msg));
                 }
@@ -251,6 +288,16 @@ pub async fn connect_and_login(
         Some(password.to_owned()),
         None,
     );
+    if conn_type == ConnType::DEFAULT_CONN {
+        // A remote-control login subscribes the connection to the peer's sound
+        // and clipboard unless it says otherwise. The agent reads neither, and a
+        // clinic's clipboard is not its business.
+        let mut lc = lc.write().unwrap();
+        let mut config = lc.load_config();
+        config.disable_audio.v = true;
+        config.disable_clipboard.v = true;
+        lc.save_config(config);
+    }
     let interface = AgentInterface::new(lc.clone());
 
     let ((mut stream, direct, _pk, _kcp, _stream_type), (feedback, rendezvous_server)) =
@@ -299,6 +346,8 @@ pub async fn connect_and_login(
                                 stream,
                                 interface,
                                 next_id: 1,
+                                opened: Instant::now(),
+                                clicked: false,
                             });
                         }
                         _ => {}
